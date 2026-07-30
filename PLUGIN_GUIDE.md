@@ -10,7 +10,8 @@
 6. [API参考](#api参考)
 7. [示例插件](#示例插件)
 8. [常见问题](#常见问题)
-9. [修订记录](#修订记录)
+9. [开发经验总结](#开发经验总结)
+10. [修订记录](#修订记录)
 
 ---
 
@@ -840,3 +841,254 @@ A: 通常是 `$api.shell()` 调用了会阻塞的命令，解决方法：
 |------|------|----------|
 | 2024-12-01 | 1.0.0 | 初始版本，包含基础文档结构和示例 |
 | 2026-07-30 | 1.1.0 | 新增[模板渲染与兼容性](#模板渲染与兼容性)章节；补充 `{{ }}` 不支持三元表达式、`v-if` 多条件切换、Tailwind 颜色类兼容性等已知问题及解决方案；新增 innerHTML 降级方案；补充 `$api.shell()` 长时间命令阻塞问题及 timeout 处理策略；新增常见问题：模板渲染异常、插件卡住无响应 |
+| 2026-07-30 | 1.2.0 | 新增[开发经验总结](#开发经验总结)章节；补充内存信息获取、配置文件存储、方法定义、弹窗实现等实践经验；新增 AI Agent 开发指南 |
+
+---
+
+## 开发经验总结
+
+> 🤖 **本章节专为 AI Agent 开发插件编写，包含实践中发现的重要经验和避坑指南**
+
+### 1. 系统信息获取
+
+#### 内存信息获取（重要）
+
+```javascript
+// ❌ 错误：free -m 在某些 BusyBox 系统上返回 KB 而非 MB
+const memResult = await this.$api.shell("free -m | grep Mem")
+
+// ✅ 正确：使用 /proc/meminfo 获取准确的内存信息
+const meminfo = await this.$api.shell("cat /proc/meminfo")
+const totalMatch = meminfo.match(/MemTotal:\s+(\d+)\s+kB/)
+const freeMatch = meminfo.match(/MemFree:\s+(\d+)\s+kB/)
+const buffersMatch = meminfo.match(/Buffers:\s+(\d+)\s+kB/)
+const cachedMatch = meminfo.match(/Cached:\s+(\d+)\s+kB/)
+
+if (totalMatch) {
+  const totalKB = parseInt(totalMatch[1])
+  const freeKB = freeMatch ? parseInt(freeMatch[1]) : 0
+  const buffersKB = buffersMatch ? parseInt(buffersMatch[1]) : 0
+  const cachedKB = cachedMatch ? parseInt(cachedMatch[1]) : 0
+  const usedKB = totalKB - freeKB - buffersKB - cachedKB
+  
+  // 转换为 MB
+  const totalMB = (totalKB / 1024).toFixed(0)
+  const usedMB = (usedKB / 1024).toFixed(0)
+  const percent = ((usedKB / totalKB) * 100).toFixed(1)
+  
+  info.memory_total = totalMB + ' MB'
+  info.memory_used = usedMB + ' MB'
+  info.memory_percent = percent + '%'
+}
+```
+
+#### 网络信息获取
+
+```javascript
+// IPv4 地址（排除回环地址）
+const ipv4 = await this.$api.shell("ip -4 addr show | grep -oP '(?<=inet\\s)\\d+(\\.\\d+){3}' | grep -v '127.0.0.1' | head -1")
+
+// IPv6 地址（排除本地链路地址）
+const ipv6 = await this.$api.shell("ip -6 addr show | grep -oP '(?<=inet6\\s)[0-9a-f:]+' | grep -v '::1' | grep -v 'fe80' | head -1")
+
+// MAC 地址
+const mac = await this.$api.shell("ip link show | grep -oP '(?<=ether\\s)[0-9a-f:]+' | head -1")
+```
+
+### 2. 配置文件存储
+
+#### 使用 JSON 格式（推荐）
+
+```javascript
+// ❌ 错误：使用 shell 脚本存储配置，解析复杂且易出错
+const configContent = `#!/bin/sh
+WEBHOOK_URL="${url}"
+BODY='${body}'`
+await this.$api.shell(`echo '${configContent}' > config.sh`)
+
+// ✅ 正确：使用 JSON 格式，简单可靠
+const config = {
+  webhookUrl: this.$data.webhookUrl,
+  headers: this.$data.headers,
+  bodyTemplate: this.$data.bodyTemplate,
+  autoSend: this.$data.autoSend
+}
+const configJson = JSON.stringify(config, null, 2)
+await this.$api.shell(`cat > /path/to/config.json << 'EOF'\n${configJson}\nEOF`)
+```
+
+#### 加载配置后同步 UI 状态
+
+```javascript
+async loadConfig() {
+  const configContent = await this.$api.shell('cat /path/to/config.json')
+  const config = JSON.parse(configContent)
+  
+  // 加载配置值
+  this.$data.webhookUrl = config.webhookUrl || ''
+  this.$data.autoSend = config.autoSend !== undefined ? config.autoSend : true
+  
+  // ✅ 重要：同步更新 UI 状态变量
+  this.$data.autoSendBtnText = this.$data.autoSend ? '已开启' : '已关闭'
+  this.$data.autoSendBtnColor = this.$data.autoSend ? '#10b981' : '#374151'
+  
+  this.$refresh()
+}
+```
+
+### 3. 方法定义与调用
+
+#### 问题：方法调用失败
+
+```javascript
+// ❌ 可能失败：某些环境下 async 方法调用会报错
+methods: {
+  async collectSystemInfo() { /* ... */ },
+  async sendWebhook() {
+    const info = await this.collectSystemInfo() // 报错：this.collectSystemInfo is not a function
+  }
+}
+
+// ✅ 解决方案：将方法调用内联化
+methods: {
+  async sendWebhook() {
+    // 直接内联系统信息收集代码
+    const info = {}
+    try {
+      info.hostname = (await this.$api.shell('hostname')).trim()
+    } catch (e) {
+      info.hostname = 'unknown'
+    }
+    // ... 其他信息收集
+  }
+}
+```
+
+#### 最佳实践
+
+- 将公共逻辑内联到调用方法中
+- 避免在方法间相互调用（特别是 async 方法）
+- 如果必须复用代码，考虑使用独立函数而非方法
+
+### 4. 模板语法限制
+
+#### 已确认的限制
+
+```html
+<!-- ❌ 不支持：三元运算符 -->
+{{ condition ? 'A' : 'B' }}
+
+<!-- ❌ 不支持：事件修饰符 -->
+<div @click.stop="handler">
+
+<!-- ❌ 不支持：复杂表达式 -->
+{{ items.length > 0 ? '有数据' : '无数据' }}
+
+<!-- ✅ 正确：使用数据属性 -->
+{{ statusText }}
+{{ btnText }}
+```
+
+#### 按钮状态管理示例
+
+```javascript
+// 数据定义
+data() {
+  return {
+    sending: false,
+    btnText: '立即发送',
+    btnColor: '#7c3aed'
+  }
+},
+
+// 状态更新方法
+methods: {
+  async sendWebhook() {
+    // 开始发送
+    this.$data.sending = true
+    this.$data.btnText = '发送中...'
+    this.$data.btnColor = '#475569'
+    this.$refresh()
+    
+    try {
+      // 发送逻辑
+    } finally {
+      // 恢复状态
+      this.$data.sending = false
+      this.$data.btnText = '立即发送'
+      this.$data.btnColor = '#7c3aed'
+      this.$refresh()
+    }
+  }
+}
+```
+
+### 5. 弹窗与对话框
+
+#### 使用内置 API（推荐）
+
+```javascript
+// ✅ 推荐：使用 $api.alert 显示信息
+this.$api.alert('标题', '内容文本')
+
+// ✅ 推荐：使用 $api.confirm 进行确认
+const confirmed = await this.$api.confirm('确认', '是否继续？')
+```
+
+#### 自定义弹窗注意事项
+
+```html
+<!-- ⚠️ 注意：自定义弹窗可能无法关闭 -->
+<!-- 问题原因：@click.stop 等修饰符不被支持 -->
+
+<!-- ✅ 解决方案：使用 $api.alert 替代 -->
+```
+
+### 6. Shell 命令执行
+
+#### 命令转义
+
+```javascript
+// ❌ 错误：直接拼接可能导致转义问题
+const body = '{"key": "value"}'
+await this.$api.shell(`echo '${body}' > file.json')
+
+// ✅ 正确：使用 heredoc 语法
+await this.$api.shell(`cat > file.json << 'EOF'\n${body}\nEOF`)
+```
+
+#### 长时间命令处理
+
+```javascript
+// ❌ 错误：命令可能卡住
+await this.$api.shell('/path/to/script.sh')
+
+// ✅ 正确：添加超时和后台执行
+await this.$api.shell('timeout 30 sh /path/to/script.sh 2>&1 &')
+```
+
+### 7. 开发流程建议
+
+1. **先测试基础功能**：确保 `$api.shell()` 能正常执行
+2. **逐步添加 UI**：先用简单按钮测试，再添加复杂交互
+3. **避免复杂语法**：使用数据属性替代模板表达式
+4. **使用内置弹窗**：`$api.alert` 和 `$api.confirm` 更可靠
+5. **配置持久化**：使用 JSON 格式存储配置
+6. **状态同步**：加载配置后更新所有 UI 状态变量
+
+### 8. 调试技巧
+
+```javascript
+// 使用 toast 显示调试信息
+this.$api.toast('变量值: ' + value, 'info')
+
+// 使用 console.log（需要打开浏览器开发者工具）
+console.log('调试信息:', data)
+
+// 捕获并显示错误
+try {
+  await someOperation()
+} catch (error) {
+  this.$api.toast('操作失败: ' + error.message, 'error')
+}
+```
